@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SLOPE</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; overflow: hidden; font-family: 'Courier New', monospace; }
+canvas { display: block; }
+#ui {
+  position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+  pointer-events: none; z-index: 10;
+}
+#score-display {
+  position: fixed; top: 30px; left: 50%; transform: translateX(-50%);
+  color: #fff; font-size: 48px; font-weight: 900;
+  text-shadow: 0 0 20px #00ffff, 0 0 40px #00ffff;
+  letter-spacing: 4px; font-family: 'Courier New', monospace;
+}
+#speed-display {
+  position: fixed; top: 90px; left: 50%; transform: translateX(-50%);
+  color: #ff0080; font-size: 18px; font-weight: 700;
+  text-shadow: 0 0 10px #ff0080;
+  letter-spacing: 6px;
+}
+#overlay {
+  position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+  background: rgba(0,0,0,0.85);
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  z-index: 20; pointer-events: all;
+  transition: opacity 0.4s;
+}
+#overlay.hidden { opacity: 0; pointer-events: none; }
+#overlay h1 {
+  font-size: 96px; font-weight: 900; letter-spacing: 16px;
+  background: linear-gradient(90deg, #00ffff, #ff0080, #00ffff);
+  background-size: 200%;
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  animation: shimmer 2s linear infinite;
+  margin-bottom: 8px;
+}
+@keyframes shimmer { 0% { background-position: 0% } 100% { background-position: 200% } }
+#overlay p {
+  color: #aaa; font-size: 18px; letter-spacing: 4px; margin-bottom: 50px;
+}
+#overlay .score-info {
+  color: #fff; font-size: 28px; letter-spacing: 4px; margin-bottom: 16px;
+  text-shadow: 0 0 20px #00ffff;
+}
+#overlay .best-info {
+  color: #ff0080; font-size: 18px; letter-spacing: 4px; margin-bottom: 50px;
+  text-shadow: 0 0 10px #ff0080;
+}
+#start-btn {
+  background: transparent; border: 2px solid #00ffff;
+  color: #00ffff; font-size: 22px; letter-spacing: 8px;
+  padding: 18px 60px; cursor: pointer;
+  font-family: 'Courier New', monospace; font-weight: 700;
+  text-shadow: 0 0 10px #00ffff; box-shadow: 0 0 20px #00ffff44;
+  transition: all 0.2s; text-transform: uppercase;
+}
+#start-btn:hover {
+  background: #00ffff22; box-shadow: 0 0 40px #00ffff88;
+  transform: scale(1.05);
+}
+.controls-hint {
+  position: fixed; bottom: 30px; left: 50%; transform: translateX(-50%);
+  color: #555; font-size: 13px; letter-spacing: 3px;
+}
+#flash {
+  position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+  pointer-events: none; z-index: 30; opacity: 0;
+  background: #ff0080;
+  transition: opacity 0.1s;
+}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="score-display">0</div>
+<div id="speed-display">SPEED ×1.0</div>
+<div id="flash"></div>
+<div id="overlay">
+  <h1>SLOPE</h1>
+  <p id="sub-text">SURVIVE THE ENDLESS DESCENT</p>
+  <div class="score-info" id="last-score" style="display:none"></div>
+  <div class="best-info" id="best-score" style="display:none"></div>
+  <button id="start-btn">PLAY</button>
+</div>
+<div class="controls-hint">← → ARROW KEYS &nbsp;|&nbsp; A D &nbsp;|&nbsp; TILT TO STEER</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+
+const W = canvas.width, H = canvas.height;
+
+const overlay = document.getElementById('overlay');
+const startBtn = document.getElementById('start-btn');
+const scoreDisplay = document.getElementById('score-display');
+const speedDisplay = document.getElementById('speed-display');
+const lastScoreEl = document.getElementById('last-score');
+const bestScoreEl = document.getElementById('best-score');
+const subText = document.getElementById('sub-text');
+const flash = document.getElementById('flash');
+
+let bestScore = parseInt(localStorage.getItem('slopeBest') || '0');
+
+const CONFIG = {
+  ROAD_WIDTH: 420,
+  TILE_HEIGHT: 120,
+  TILE_COUNT: 20,
+  BASE_SPEED: 8,
+  MAX_SPEED: 28,
+  ACCEL: 0.003,
+  BALL_RADIUS: 18,
+  BALL_Y: H * 0.55,
+  FOV: 500,
+  CURVE_STRENGTH: 0.018,
+  OBSTACLE_CHANCE: 0.22,
+};
+
+let state = 'menu';
+let keys = {};
+let score = 0;
+let speed = CONFIG.BASE_SPEED;
+let scrollZ = 0;
+let cameraX = 0;
+let cameraXVel = 0;
+let ball = { x: W / 2, y: CONFIG.BALL_Y, vx: 0, vy: 0, rotation: 0 };
+let tiles = [];
+let particles = [];
+let frameCount = 0;
+let totalCurve = 0;
+
+function randomBetween(a, b) { return a + Math.random() * (b - a); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function generateTile(index) {
+  const prevTile = tiles[index - 1];
+  const prevCurve = prevTile ? prevTile.curve : 0;
+  let curve = prevCurve + randomBetween(-CONFIG.CURVE_STRENGTH, CONFIG.CURVE_STRENGTH);
+  curve = Math.max(-0.06, Math.min(0.06, curve));
+
+  const prevX = prevTile ? prevTile.x : 0;
+  const x = prevX + curve * 800;
+
+  const obstacles = [];
+  if (index > 5 && Math.random() < CONFIG.OBSTACLE_CHANCE) {
+    const laneCount = Math.random() < 0.3 ? 2 : 1;
+    const usedLanes = new Set();
+    for (let i = 0; i < laneCount; i++) {
+      let lane;
+      do { lane = Math.floor(randomBetween(-1.5, 1.5)); } while (usedLanes.has(lane));
+      usedLanes.add(lane);
+      obstacles.push({
+        laneX: lane * (CONFIG.ROAD_WIDTH / 3.2),
+        type: Math.random() < 0.5 ? 'block' : 'diamond',
+      });
+    }
+  }
+
+  const colorSeed = Math.floor(index / 4) % 3;
+  const colors = ['#0a0a2e', '#0d0d1a', '#080820'];
+
+  return { z: index * CONFIG.TILE_HEIGHT, x, curve, obstacles, color: colors[colorSeed] };
+}
+
+function initGame() {
+  tiles = [];
+  particles = [];
+  scrollZ = 0;
+  cameraX = 0;
+  cameraXVel = 0;
+  score = 0;
+  speed = CONFIG.BASE_SPEED;
+  frameCount = 0;
+  totalCurve = 0;
+  ball = { x: W / 2, y: CONFIG.BALL_Y, vx: 0, vy: 0, rotation: 0 };
+  for (let i = 0; i < CONFIG.TILE_COUNT + 5; i++) {
+    tiles.push(generateTile(i));
+  }
+}
+
+function project3D(worldX, worldZ, cameraXOffset) {
+  const relZ = worldZ - scrollZ;
+  if (relZ <= 0) return null;
+  const scale = CONFIG.FOV / relZ;
+  const screenX = (W / 2) + (worldX - cameraXOffset) * scale;
+  const screenY = H * 0.72 - relZ * 0.18;
+  return { x: screenX, y: screenY, scale };
+}
+
+function getTileAtZ(z) {
+  for (let i = tiles.length - 1; i >= 0; i--) {
+    if (tiles[i].z <= z) return tiles[i];
+  }
+  return tiles[0];
+}
+
+function checkBallOnRoad() {
+  const tile = getTileAtZ(scrollZ + H * 0.3);
+  if (!tile) return true;
+  const tileScreenX = W / 2 + tile.x - cameraX;
+  const halfRoad = CONFIG.ROAD_WIDTH / 2;
+  const ballRelX = ball.x - tileScreenX;
+  return Math.abs(ballRelX) < halfRoad - CONFIG.BALL_RADIUS;
+}
+
+function checkObstacleCollision() {
+  const ballWorldX = ball.x - W / 2 + cameraX;
+  for (const tile of tiles) {
+    const relZ = tile.z - scrollZ;
+    if (relZ < 60 || relZ > 200) continue;
+    for (const obs of tile.obstacles) {
+      const obsWorldX = tile.x + obs.laneX;
+      const scale = CONFIG.FOV / relZ;
+      const obsScreenX = W / 2 + (obsWorldX - cameraX) * scale;
+      const obsScreenY = H * 0.72 - relZ * 0.18;
+      const obsSize = 28 * scale;
+
+      const dx = ball.x - obsScreenX;
+      const dy = ball.y - obsScreenY;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < CONFIG.BALL_RADIUS + obsSize * 0.5) return true;
+    }
+  }
+  return false;
+}
+
+function spawnParticles(x, y, count, color) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const sp = randomBetween(2, 10);
+    particles.push({
+      x, y, vx: Math.cos(angle) * sp, vy: Math.sin(angle) * sp,
+      life: 1, decay: randomBetween(0.02, 0.06),
+      size: randomBetween(3, 10), color,
+    });
+  }
+}
+
+function triggerDeath() {
+  state = 'dead';
+  spawnParticles(ball.x, ball.y, 60, '#ff0080');
+  spawnParticles(ball.x, ball.y, 40, '#00ffff');
+
+  flash.style.opacity = '0.7';
+  setTimeout(() => { flash.style.opacity = '0'; }, 150);
+
+  const finalScore = Math.floor(score);
+  if (finalScore > bestScore) {
+    bestScore = finalScore;
+    localStorage.setItem('slopeBest', bestScore);
+  }
+
+  setTimeout(() => {
+    lastScoreEl.textContent = `SCORE: ${finalScore}`;
+    lastScoreEl.style.display = 'block';
+    bestScoreEl.textContent = `BEST: ${bestScore}`;
+    bestScoreEl.style.display = 'block';
+    subText.style.display = 'none';
+    startBtn.textContent = 'RETRY';
+    overlay.classList.remove('hidden');
+    state = 'menu';
+  }, 600);
+}
+
+function drawBackground() {
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#000005');
+  grad.addColorStop(0.5, '#05001a');
+  grad.addColorStop(1, '#0a0020');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.save();
+  for (let i = 0; i < 80; i++) {
+    const sx = ((i * 137 + frameCount * 0.1) % W);
+    const sy = ((i * 211 + frameCount * 0.05) % (H * 0.7));
+    const brightness = 0.3 + 0.7 * Math.sin(i + frameCount * 0.02);
+    ctx.fillStyle = `rgba(255,255,255,${brightness * 0.5})`;
+    ctx.fillRect(sx, sy, 1, 1);
+  }
+  ctx.restore();
+}
+
+function drawRoad() {
+  const visibleTiles = [];
+  for (const tile of tiles) {
+    const relZ = tile.z - scrollZ;
+    if (relZ > 0 && relZ < CONFIG.TILE_HEIGHT * CONFIG.TILE_COUNT) {
+      visibleTiles.push(tile);
+    }
+  }
+  visibleTiles.sort((a, b) => b.z - a.z);
+
+  for (let ti = 0; ti < visibleTiles.length - 1; ti++) {
+    const tile = visibleTiles[ti];
+    const nextTile = visibleTiles[ti + 1];
+
+    const far = project3D(tile.x, tile.z, cameraX);
+    const near = project3D(nextTile.x, nextTile.z, cameraX);
+    if (!far || !near) continue;
+
+    const farHalfW = (CONFIG.ROAD_WIDTH / 2) * far.scale;
+    const nearHalfW = (CONFIG.ROAD_WIDTH / 2) * near.scale;
+
+    const progress = ti / visibleTiles.length;
+    const fog = Math.pow(progress, 1.5);
+
+    ctx.beginPath();
+    ctx.moveTo(far.x - farHalfW, far.y);
+    ctx.lineTo(far.x + farHalfW, far.y);
+    ctx.lineTo(near.x + nearHalfW, near.y);
+    ctx.lineTo(near.x - nearHalfW, near.y);
+    ctx.closePath();
+
+    const tileColor = ti % 2 === 0 ? '#0e0e2a' : '#080818';
+    ctx.fillStyle = tileColor;
+    ctx.fill();
+
+    const edgeGrad = ctx.createLinearGradient(far.x - farHalfW, 0, far.x + farHalfW, 0);
+    edgeGrad.addColorStop(0, `rgba(0,255,255,${0.8 - fog * 0.6})`);
+    edgeGrad.addColorStop(0.04, `rgba(0,255,255,0)`);
+    edgeGrad.addColorStop(0.96, `rgba(0,255,255,0)`);
+    edgeGrad.addColorStop(1, `rgba(0,255,255,${0.8 - fog * 0.6})`);
+
+    ctx.fillStyle = edgeGrad;
+    ctx.fill();
+
+    ctx.strokeStyle = `rgba(0,255,255,${(0.9 - fog * 0.7)})`;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(far.x - farHalfW, far.y);
+    ctx.lineTo(near.x - nearHalfW, near.y);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(far.x + farHalfW, far.y);
+    ctx.lineTo(near.x + nearHalfW, near.y);
+    ctx.stroke();
+
+    if (ti % 3 === 0) {
+      ctx.strokeStyle = `rgba(0,255,255,${(0.2 - fog * 0.15)})`;
+      ctx.lineWidth = 0.5;
+      ctx.beginPath();
+      ctx.moveTo(far.x, far.y);
+      ctx.lineTo(near.x, near.y);
+      ctx.stroke();
+    }
+
+    for (const obs of tile.obstacles) {
+      const obsWorldX = tile.x + obs.laneX;
+      const obsFarProj = project3D(obsWorldX, tile.z, cameraX);
+      if (!obsFarProj) continue;
+      const obsSize = 28 * obsFarProj.scale;
+
+      if (obs.type === 'block') {
+        const grd = ctx.createRadialGradient(
+          obsFarProj.x, obsFarProj.y, 0,
+          obsFarProj.x, obsFarProj.y, obsSize
+        );
+        grd.addColorStop(0, '#ff4488');
+        grd.addColorStop(0.5, '#cc0044');
+        grd.addColorStop(1, '#660022');
+        ctx.fillStyle = grd;
+        ctx.shadowColor = '#ff0080';
+        ctx.shadowBlur = 20 * obsFarProj.scale;
+        ctx.fillRect(
+          obsFarProj.x - obsSize * 0.6, obsFarProj.y - obsSize * 0.8,
+          obsSize * 1.2, obsSize * 1.6
+        );
+        ctx.shadowBlur = 0;
+
+        ctx.strokeStyle = '#ff88cc';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(
+          obsFarProj.x - obsSize * 0.6, obsFarProj.y - obsSize * 0.8,
+          obsSize * 1.2, obsSize * 1.6
+        );
+      } else {
+        ctx.save();
+        ctx.translate(obsFarProj.x, obsFarProj.y);
+        ctx.rotate(Math.PI / 4 + frameCount * 0.03);
+        const grd = ctx.createRadialGradient(0, 0, 0, 0, 0, obsSize);
+        grd.addColorStop(0, '#ff8800');
+        grd.addColorStop(0.5, '#ff4400');
+        grd.addColorStop(1, '#aa2200');
+        ctx.fillStyle = grd;
+        ctx.shadowColor = '#ff6600';
+        ctx.shadowBlur = 20 * obsFarProj.scale;
+        ctx.fillRect(-obsSize * 0.7, -obsSize * 0.7, obsSize * 1.4, obsSize * 1.4);
+        ctx.shadowBlur = 0;
+        ctx.restore();
+      }
+    }
+  }
+}
+
+function drawBall() {
+  if (state === 'dead') return;
+  const x = ball.x, y = ball.y, r = CONFIG.BALL_RADIUS;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(ball.rotation);
+
+  const grd = ctx.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.1, 0, 0, r);
+  grd.addColorStop(0, '#88ffff');
+  grd.addColorStop(0.4, '#00aaff');
+  grd.addColorStop(0.8, '#0044cc');
+  grd.addColorStop(1, '#001a88');
+  ctx.fillStyle = grd;
+
+  ctx.shadowColor = '#00ffff';
+  ctx.shadowBlur = 30;
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(-r * 0.2, -r * 0.2, r * 0.4, 0, Math.PI * 2);
+  ctx.stroke();
+
+  for (let i = 0; i < 3; i++) {
+    const lineAngle = (i / 3) * Math.PI;
+    ctx.strokeStyle = 'rgba(0,200,255,0.3)';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.85, lineAngle, lineAngle + Math.PI);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+
+  const trailAlpha = 0.15;
+  for (let t = 1; t <= 4; t++) {
+    const tr = r * (1 - t * 0.15);
+    ctx.beginPath();
+    ctx.arc(x - ball.vx * t * 1.5, y, tr, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(0,200,255,${trailAlpha - t * 0.03})`;
+    ctx.fill();
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.shadowColor = p.color;
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawGrid() {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(0,255,255,0.04)';
+  ctx.lineWidth = 1;
+  for (let gx = 0; gx < W; gx += 80) {
+    ctx.beginPath();
+    ctx.moveTo(gx, 0);
+    ctx.lineTo(gx, H);
+    ctx.stroke();
+  }
+  for (let gy = 0; gy < H; gy += 80) {
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(W, gy);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function update() {
+  if (state !== 'playing') return;
+
+  frameCount++;
+  speed = Math.min(CONFIG.MAX_SPEED, CONFIG.BASE_SPEED + frameCount * CONFIG.ACCEL);
+  score += speed * 0.05;
+
+  scoreDisplay.textContent = Math.floor(score);
+  speedDisplay.textContent = `SPEED ×${(speed / CONFIG.BASE_SPEED).toFixed(1)}`;
+
+  scrollZ += speed;
+  totalCurve += (tiles[0]?.curve || 0) * speed;
+
+  while (tiles.length > 0 && tiles[0].z < scrollZ - CONFIG.TILE_HEIGHT) {
+    tiles.shift();
+  }
+  const lastZ = tiles[tiles.length - 1]?.z || scrollZ;
+  while (tiles.length < CONFIG.TILE_COUNT + 5) {
+    const idx = Math.floor(lastZ / CONFIG.TILE_HEIGHT) + 1;
+    tiles.push(generateTile(tiles.length));
+    tiles[tiles.length - 1].z = lastZ + CONFIG.TILE_HEIGHT;
+  }
+
+  const currentTile = getTileAtZ(scrollZ);
+  const targetCamX = W / 2 + (currentTile ? currentTile.x : 0);
+  const camDiff = targetCamX - (W / 2 + cameraX);
+  cameraXVel += camDiff * 0.0015;
+  cameraXVel *= 0.92;
+  cameraX += cameraXVel;
+
+  const steerAcc = 0.9;
+  const steerFriction = 0.82;
+  if (keys['ArrowLeft'] || keys['a'] || keys['A']) ball.vx -= steerAcc;
+  if (keys['ArrowRight'] || keys['d'] || keys['D']) ball.vx += steerAcc;
+  ball.vx *= steerFriction;
+  ball.x += ball.vx;
+  ball.rotation += ball.vx * 0.05;
+
+  ball.x = Math.max(CONFIG.BALL_RADIUS, Math.min(W - CONFIG.BALL_RADIUS, ball.x));
+
+  if (!checkBallOnRoad() || checkObstacleCollision()) {
+    triggerDeath();
+    return;
+  }
+
+  for (const p of particles) {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.3;
+    p.life -= p.decay;
+  }
+  particles = particles.filter(p => p.life > 0);
+
+  if (frameCount % 3 === 0) {
+    spawnParticles(ball.x, ball.y + CONFIG.BALL_RADIUS, 1, '#00ffff44');
+    particles[particles.length - 1].vy = randomBetween(1, 3);
+    particles[particles.length - 1].vx = randomBetween(-1, 1);
+    particles[particles.length - 1].decay = 0.1;
+    particles[particles.length - 1].size = randomBetween(2, 5);
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  drawBackground();
+  drawGrid();
+  drawRoad();
+  drawParticles();
+  drawBall();
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+startBtn.addEventListener('click', () => {
+  subText.style.display = 'block';
+  lastScoreEl.style.display = 'none';
+  bestScoreEl.style.display = 'none';
+  startBtn.textContent = 'PLAY';
+  overlay.classList.add('hidden');
+  initGame();
+  state = 'playing';
+});
+
+document.addEventListener('keydown', e => {
+  keys[e.key] = true;
+  if (state === 'menu' && (e.key === ' ' || e.key === 'Enter')) startBtn.click();
+});
+document.addEventListener('keyup', e => { keys[e.key] = false; });
+
+window.addEventListener('deviceorientation', e => {
+  if (state !== 'playing') return;
+  const tilt = e.gamma;
+  if (tilt !== null) ball.vx += tilt * 0.15;
+});
+
+window.addEventListener('resize', () => {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+});
+
+loop();
+</script>
+</body>
+</html>
